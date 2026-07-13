@@ -70,7 +70,29 @@ describe("tokensByDay", () => {
 })
 
 describe("spendByModel", () => {
-	test("caps to top-6 models + 'other' and conserves total spend", () => {
+	test("uses chronological minute buckets with incremental USD values", () => {
+		const agg = new Aggregator()
+		const base = 1_700_000_040_000 // exactly on a minute boundary
+		const rows = [
+			assistant({ id: "late", modelID: "model-a", cost: 0, input: 100, output: 50, time: { created: base + 60_001 } }),
+			assistant({ id: "first-b", modelID: "model-b", cost: 0, input: 200, output: 0, time: { created: base + 1 } }),
+			assistant({ id: "second-a", modelID: "model-a", cost: 0, input: 300, output: 0, time: { created: base + 60_001 } }),
+			assistant({ id: "first-a", modelID: "model-a", cost: 0, input: 100, output: 0, time: { created: base + 2 } }),
+		]
+		for (const row of rows) agg.ingestAssistant(row)
+
+		const snap = agg.computeSnapshot(ROOT).spendByModel
+		expect(snap.bucketMs).toBe(60_000)
+		expect(snap.models).toEqual(["anthropic/model-a", "anthropic/model-b"])
+		expect(snap.points.map((point) => point.t)).toEqual([base, base + 60_000])
+		expect(snap.points.map((point) => point["anthropic/model-a"] ?? 0)).toEqual([
+			apiEquivalentCost(rec({ id: "first-a", modelID: "model-a", providerID: "anthropic", cost: 0, input: 100, output: 0, time: { created: base + 2 } })),
+			apiEquivalentCost(rec({ id: "second-a", modelID: "model-a", providerID: "anthropic", cost: 0, input: 300, output: 0, time: { created: base + 60_001 } })) +
+				apiEquivalentCost(rec({ id: "late", modelID: "model-a", providerID: "anthropic", cost: 0, input: 100, output: 50, time: { created: base + 60_001 } })),
+		])
+	})
+
+	test("preserves raw per-model attribution and conserves total spend", () => {
 		const agg = new Aggregator()
 		const base = 1_700_000_000_000
 		// 8 distinct models → top 6 + other
@@ -78,8 +100,8 @@ describe("spendByModel", () => {
 			agg.ingestAssistant(assistant({ id: `m${i}`, modelID: `model-${i}`, providerID: "p", cost: (i + 1) / 10, time: { created: base + i * 60_000 } }))
 		}
 		const snap = agg.computeSnapshot(ROOT)
-		expect(snap.spendByModel.models).toContain("other")
-		expect(snap.spendByModel.models.length).toBe(7) // 6 + other
+		expect(snap.spendByModel.models).not.toContain("other")
+		expect(snap.spendByModel.models.length).toBe(8)
 		const summed = snap.spendByModel.points.reduce((s, pt) => {
 			for (const m of snap.spendByModel.models) s += (pt as Record<string, number>)[m] ?? 0
 			return s
@@ -88,8 +110,21 @@ describe("spendByModel", () => {
 		expect(summed).toBeCloseTo(expected, 6)
 	})
 
+	test("retains approximately 8h20m at minute resolution", () => {
+		const agg = new Aggregator()
+		const base = 1_700_000_040_000
+		for (let i = 0; i <= 500; i++) {
+			agg.ingestAssistant(assistant({ id: `cap-${i}`, cost: 0.01, time: { created: base + i * 60_000 } }))
+		}
+		const series = agg.computeSnapshot(ROOT).spendByModel
+		expect(series.bucketMs).toBe(60_000)
+		expect(series.points).toHaveLength(500)
+		expect(series.points[0]!.t).toBe(base + 60_000)
+		expect(series.points.at(-1)!.t).toBe(base + 500 * 60_000)
+	})
+
 	test("empty when there are no records", () => {
-		expect(new Aggregator().computeSnapshot(ROOT).spendByModel).toEqual({ models: [], points: [] })
+		expect(new Aggregator().computeSnapshot(ROOT).spendByModel).toEqual({ bucketMs: 60_000, models: [], points: [] })
 	})
 })
 
@@ -119,7 +154,7 @@ describe("chart aggregation fuzzing", () => {
 
 				expect(snap.activityByHour.length).toBe(24)
 				expect(snap.activityByHour.reduce((s, b) => s + b.tokens, 0)).toBe(snap.totals.tokens)
-				expect(snap.spendByModel.models.length).toBeLessThanOrEqual(7)
+				expect(snap.spendByModel.models.length).toBeLessThanOrEqual(8)
 
 				const summed = snap.spendByModel.points.reduce((s, pt) => {
 					for (const m of snap.spendByModel.models) s += (pt as Record<string, number>)[m] ?? 0

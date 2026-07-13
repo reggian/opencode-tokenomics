@@ -113,6 +113,8 @@ export interface DayTokens {
 export interface ModelSeries {
   models: string[]
   points: Array<{ t: number; [model: string]: number }>
+  /** Optional bucket size; missing is treated as the legacy 60-second format. */
+  bucketMs?: number
 }
 export interface ProjectSnapshot {
   projectKey: string

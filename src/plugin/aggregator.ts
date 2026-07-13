@@ -68,6 +68,8 @@ export function schemaComplexity(parameters: unknown): "simple" | "complex" | "u
 
 const FLUSH_DEBOUNCE_MS = 400
 const MAX_SERIES_POINTS = 500
+const MODEL_SERIES_BUCKET_MS = 60_000 as const
+const MAX_MODEL_SERIES_POINTS = 500
 
 /**
  * opencode sets a message's `path.root` to the worktree, which is the git root for git
@@ -514,7 +516,7 @@ export class Aggregator {
 			series: this.on("spend") ? buildSeries(recs) : [],
 			activityByHour: this.on("activityByHour") ? buildActivityByHour(recs) : [],
 			tokensByDay: this.on("tokensByDay") ? buildTokensByDay(recs) : [],
-			spendByModel: this.on("spendByModel") ? buildSeriesByModel(recs) : { models: [], points: [] },
+			spendByModel: this.on("spendByModel") || this.on("spendByModelRate") ? buildSeriesByModel(recs) : emptyModelSeries(),
 		}
 	}
 
@@ -583,34 +585,36 @@ function buildTokensByDay(recs: UsageRecord[]): DayTokens[] {
 }
 
 /**
- * Per-minute *incremental* spend (API-equivalent) split across the top-6 models + "other".
- * Incremental (not cumulative) so the dashboard can cumulate and merge across projects.
+ * Per-minute *incremental* spend (API-equivalent) for every observed model.
+ * Incremental (not cumulative) so the dashboard can cumulate and merge across projects. The
+ * model list remains spend-ranked for frontend display limiting; no model data is folded here.
  */
 function buildSeriesByModel(recs: UsageRecord[]): ModelSeries {
-	if (recs.length === 0) return { models: [], points: [] }
+	if (recs.length === 0) return emptyModelSeries()
+	const models = new Set<string>()
 	const weight = new Map<string, number>()
+	const byBucket = new Map<number, Record<string, number>>()
 	for (const r of recs) {
+		const bucket = Math.floor(r.createdAt / MODEL_SERIES_BUCKET_MS) * MODEL_SERIES_BUCKET_MS
 		const k = `${r.providerID}/${r.modelID}`
+		models.add(k)
 		weight.set(k, (weight.get(k) ?? 0) + apiEquivalentCost(r))
+		const slot = byBucket.get(bucket) ?? {}
+		slot[k] = (slot[k] ?? 0) + apiEquivalentCost(r)
+		byBucket.set(bucket, slot)
 	}
-	const ranked = [...weight.keys()].sort((a, b) => (weight.get(b) ?? 0) - (weight.get(a) ?? 0))
-	const top = ranked.slice(0, 6)
-	const topSet = new Set(top)
-	const models = ranked.length > top.length ? [...top, "other"] : [...top]
-
-	const byMinute = new Map<number, Record<string, number>>()
-	for (const r of recs) {
-		const minute = Math.floor(r.createdAt / 60_000) * 60_000
-		const k = `${r.providerID}/${r.modelID}`
-		const key = topSet.has(k) ? k : "other"
-		const slot = byMinute.get(minute) ?? {}
-		slot[key] = (slot[key] ?? 0) + apiEquivalentCost(r)
-		byMinute.set(minute, slot)
-	}
-	const points = [...byMinute.entries()]
+	const points = [...byBucket.entries()]
 		.sort((a, b) => a[0] - b[0])
 		.map(([t, slot]) => ({ t, ...slot }))
-	return { models, points: points.length > MAX_SERIES_POINTS ? points.slice(-MAX_SERIES_POINTS) : points }
+	return {
+		bucketMs: MODEL_SERIES_BUCKET_MS,
+		models: [...models].sort((a, b) => (weight.get(b) ?? 0) - (weight.get(a) ?? 0) || a.localeCompare(b)),
+		points: points.length > MAX_MODEL_SERIES_POINTS ? points.slice(-MAX_MODEL_SERIES_POINTS) : points,
+	}
+}
+
+function emptyModelSeries(): ModelSeries {
+	return { bucketMs: MODEL_SERIES_BUCKET_MS, models: [], points: [] }
 }
 
 /** Bucket records into a cumulative cost/token series (per minute, capped). */

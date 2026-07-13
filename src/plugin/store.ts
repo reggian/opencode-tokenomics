@@ -16,7 +16,7 @@ import * as fs from "node:fs"
 import * as fsp from "node:fs/promises"
 import * as path from "node:path"
 import { config, projectKey } from "./config"
-import { emptyTotals, type GlobalSnapshot, type ProjectSnapshot, type UsageRecord } from "./types"
+import { emptyTotals, type GlobalSnapshot, type ModelSeries, type ProjectSnapshot, type UsageRecord } from "./types"
 
 export async function ensureDirs(): Promise<void> {
 	await fsp.mkdir(config.projectsDir, { recursive: true })
@@ -67,6 +67,24 @@ function isProjectSnapshot(value: unknown): value is ProjectSnapshot {
 	return typeof totals === "object" && totals !== null
 }
 
+/** Model-series shape shared by current and legacy snapshots. */
+function modelSeriesShape(value: unknown): value is { models: string[]; points: Array<{ t: number; [model: string]: number }> } {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+	const series = value as { models?: unknown; points?: unknown }
+	return Array.isArray(series.models) && series.models.every((m) => typeof m === "string") && Array.isArray(series.points)
+}
+
+function normalizeSnapshot(snapshot: ProjectSnapshot): ProjectSnapshot {
+	const value = snapshot.spendByModel as unknown
+	if (!modelSeriesShape(value)) return { ...snapshot, spendByModel: { bucketMs: 60_000, models: [], points: [] } }
+	const bucketMs = (value as { bucketMs?: unknown }).bucketMs
+	if (bucketMs === 60_000) return snapshot
+	// Legacy snapshots omitted bucketMs but used minute buckets; preserve their valid data.
+	if (bucketMs === undefined) return { ...snapshot, spendByModel: { ...value, bucketMs: 60_000 } as ModelSeries }
+	// An explicit unknown granularity is unsafe to reinterpret as minute data.
+	return { ...snapshot, spendByModel: { bucketMs: 60_000, models: [], points: [] } }
+}
+
 /** Read every persisted project snapshot. Skips unreadable/partial/malformed files. */
 export async function readAllSnapshots(): Promise<ProjectSnapshot[]> {
 	let names: string[]
@@ -82,7 +100,7 @@ export async function readAllSnapshots(): Promise<ProjectSnapshot[]> {
 			const raw = await fsp.readFile(path.join(config.projectsDir, name), "utf8")
 			const parsed: unknown = JSON.parse(raw)
 			// Skip valid-JSON-but-wrong-shape files so one bad snapshot can't crash readGlobal.
-			if (isProjectSnapshot(parsed)) out.push(parsed)
+			if (isProjectSnapshot(parsed)) out.push(normalizeSnapshot(parsed))
 		} catch {
 			// partial write mid-rename; next tick will have it
 		}

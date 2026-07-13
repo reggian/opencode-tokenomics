@@ -39,7 +39,7 @@ function snapshot(root: string, cost: number, updatedAt = 1000): ProjectSnapshot
 		series: [],
 		activityByHour: [],
 		tokensByDay: [],
-		spendByModel: { models: [], points: [] },
+		spendByModel: { bucketMs: 60_000, models: [], points: [] },
 	}
 }
 
@@ -96,6 +96,30 @@ describe("store disk resilience", () => {
 		expect(all.find((s) => s.projectRoot === root)?.totals.cost).toBe(7.5)
 		// The whole read still merges cleanly rather than throwing.
 		expect(() => mergeGlobal(all)).not.toThrow()
+	})
+
+	test("backfills legacy model spend series as minute-bucket data", async () => {
+		await ensureDirs()
+		const root = `/disk-test/${process.pid}/old-model-series`
+		const file = path.join(config.projectsDir, `${projectKey(root)}.json`)
+		const old = snapshot(root, 2.5) as unknown as Record<string, unknown>
+		old.spendByModel = { models: ["old/model"], points: [{ t: 60_000, "old/model": 1 }] }
+		await fsp.writeFile(file, JSON.stringify(old), "utf8")
+
+		const mine = (await readAllSnapshots()).find((s) => s.projectRoot === root)
+		expect(mine?.spendByModel).toEqual({ bucketMs: 60_000, models: ["old/model"], points: [{ t: 60_000, "old/model": 1 }] })
+	})
+
+	test("clears explicitly incompatible model-series granularity", async () => {
+		await ensureDirs()
+		const root = `/disk-test/${process.pid}/incompatible-model-series`
+		const file = path.join(config.projectsDir, `${projectKey(root)}.json`)
+		const incompatible = snapshot(root, 3.5) as unknown as Record<string, unknown>
+		incompatible.spendByModel = { bucketMs: 15_000, models: ["future/model"], points: [{ t: 15_000, "future/model": 1 }] }
+		await fsp.writeFile(file, JSON.stringify(incompatible), "utf8")
+
+		const mine = (await readAllSnapshots()).find((s) => s.projectRoot === root)
+		expect(mine?.spendByModel).toEqual({ bucketMs: 60_000, models: [], points: [] })
 	})
 
 	test("loadRecords returns [] for missing and corrupt files", async () => {

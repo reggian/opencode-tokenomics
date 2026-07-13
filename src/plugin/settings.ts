@@ -21,6 +21,7 @@ export const CARD_IDS = [
 	"effByModel",
 	"activityByHour",
 	"spendByModel",
+	"spendByModelRate",
 	"tokensByDay",
 ] as const
 export type CardId = (typeof CARD_IDS)[number]

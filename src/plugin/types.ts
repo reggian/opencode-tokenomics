@@ -185,11 +185,13 @@ export interface DayTokens {
 }
 
 /**
- * Per-minute spend split across the top models (+ "other"), as *incremental* dollars per
- * bucket. The dashboard cumulates client-side (and can merge across projects by summing
- * increments). `apiEquivalentCost` is used so subscription usage isn't flat.
+ * Per-minute spend split across every observed model, as *incremental* dollars per bucket.
+ * The dashboard may limit the displayed models, but the backend preserves attribution so
+ * projects can be merged without a lossy top-model fold. `apiEquivalentCost` is used so
+ * subscription usage isn't flat.
  */
 export interface ModelSeries {
+	bucketMs: 60_000
 	models: string[]
 	points: Array<{ t: number; [model: string]: number }>
 }

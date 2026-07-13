@@ -35,7 +35,7 @@ function snap(root: string, cost = 1): ProjectSnapshot {
 		series: [],
 		activityByHour: [],
 		tokensByDay: [],
-		spendByModel: { models: [], points: [] },
+		spendByModel: { bucketMs: 60_000, models: [], points: [] },
 	}
 }
 

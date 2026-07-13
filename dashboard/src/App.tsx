@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react"
-import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
 import { Activity, AlertTriangle, ChevronRight, Clock, Coins, Cpu, Database, GitBranch, Gauge, Layers, Menu, Search, Settings2, Sparkles, Trash2, Users, Wrench, Zap } from "lucide-react"
 
 import { Card, CardContent } from "@/components/ui/card"
@@ -48,6 +48,7 @@ interface View {
   activityByHour: HourBucket[]
   tokensByDay: DayTokens[]
   spendByModel: ModelSeries
+  spendByModelRate: ModelSeries
 }
 
 /** Toggleable cards — must mirror CARD_IDS in src/plugin/settings.ts. */
@@ -63,6 +64,7 @@ const CARDS: { id: string; label: string }[] = [
   { id: "effByModel", label: "Cost efficiency ($/M)" },
   { id: "activityByHour", label: "Activity by hour" },
   { id: "spendByModel", label: "Spend over time by model" },
+  { id: "spendByModelRate", label: "Spend per time bucket by model" },
   { id: "tokensByDay", label: "Tokens by day" },
 ]
 type Cards = Record<string, boolean>
@@ -145,41 +147,100 @@ function mergeTokensByDay(projects: ProjectSnapshot[]): DayTokens[] {
   return [...map.values()].sort((a, b) => a.day - b.day)
 }
 
-// Merge per-project incremental model-series: union models (top 6 by weight + "other"), sum increments per minute.
-function mergeModelSeries(projects: ProjectSnapshot[]): ModelSeries {
-  const weight = new Map<string, number>()
-  const byMinute = new Map<number, Record<string, number>>()
+const MODEL_SPEND_BUCKET_MS = 60_000
+const MAX_REALTIME_BUCKETS = 500
+const LIVE_CHART_BUCKETS = 60
+
+/** Fill the live series onto a complete minute grid. Missing bucketMs is legacy minute data. */
+function normalizeRealtimeModelSeries(ms: ModelSeries): ModelSeries {
+  const bucketMs = ms.bucketMs ?? MODEL_SPEND_BUCKET_MS
+  if (bucketMs !== MODEL_SPEND_BUCKET_MS || !ms.points.length) {
+    return { bucketMs: ms.bucketMs, models: [], points: [] }
+  }
+  const byBucket = new Map<number, Record<string, number>>()
+  for (const point of ms.points) {
+    const t = Math.floor(point.t / MODEL_SPEND_BUCKET_MS) * MODEL_SPEND_BUCKET_MS
+    const row = byBucket.get(t) ?? {}
+    for (const model of ms.models) row[model] = (row[model] ?? 0) + ((point as Record<string, number>)[model] ?? 0)
+    byBucket.set(t, row)
+  }
+  if (!byBucket.size) return { bucketMs: MODEL_SPEND_BUCKET_MS, models: ms.models, points: [] }
+
+  const latest = Math.floor(Date.now() / MODEL_SPEND_BUCKET_MS) * MODEL_SPEND_BUCKET_MS
+  const earliest = latest - (LIVE_CHART_BUCKETS - 1) * MODEL_SPEND_BUCKET_MS
+  const points: Array<{ t: number; [model: string]: number }> = []
+  for (let t = earliest; t <= latest; t += MODEL_SPEND_BUCKET_MS) {
+    const row: { t: number; [model: string]: number } = { t }
+    for (const model of ms.models) row[model] = byBucket.get(t)?.[model] ?? 0
+    points.push(row)
+  }
+  return { bucketMs: MODEL_SPEND_BUCKET_MS, models: ms.models, points }
+}
+
+/** Merge raw incremental model points without time-grid normalization. */
+function mergeRawModelSeries(projects: ProjectSnapshot[]): ModelSeries {
+  const byBucket = new Map<number, Record<string, number>>()
+  const models = new Set<string>()
+  let bucketMs: number | undefined
+  let sawBucketMs = false
+  let invalidBucketMs = false
   for (const p of projects) {
     const ms = p.spendByModel
     if (!ms?.points?.length) continue
+    const effectiveBucketMs = ms.bucketMs ?? MODEL_SPEND_BUCKET_MS
+    if (!sawBucketMs) {
+      bucketMs = effectiveBucketMs
+      sawBucketMs = true
+    } else if (effectiveBucketMs !== bucketMs) {
+      invalidBucketMs = true
+    }
+    for (const model of ms.models) models.add(model)
     for (const pt of ms.points) {
-      const slot = byMinute.get(pt.t) ?? {}
+      const slot = byBucket.get(pt.t) ?? {}
       for (const m of ms.models) {
         const v = (pt as Record<string, number>)[m] ?? 0
-        if (!v) continue
         slot[m] = (slot[m] ?? 0) + v
-        weight.set(m, (weight.get(m) ?? 0) + v)
       }
-      byMinute.set(pt.t, slot)
+      byBucket.set(pt.t, slot)
     }
   }
-  if (!byMinute.size) return { models: [], points: [] }
-  const ranked = [...weight.keys()].sort((a, b) => (weight.get(b) ?? 0) - (weight.get(a) ?? 0))
-  // keep "other" last if present
-  const named = ranked.filter((m) => m !== "other")
+  if (!byBucket.size) return { bucketMs, models: [], points: [] }
+  // Disjoint project histories can expand the union; retain the newest buckets.
+  const timestamps = [...byBucket.keys()].sort((a, b) => a - b).slice(-MAX_REALTIME_BUCKETS)
+  return {
+    bucketMs: invalidBucketMs ? undefined : bucketMs,
+    models: [...models],
+    points: timestamps.map((t) => {
+      const slot = byBucket.get(t) ?? {}
+      const row: { t: number; [m: string]: number } = { t }
+      for (const [m, v] of Object.entries(slot)) row[m] = v
+      return row
+    }),
+  }
+}
+
+/** Keep the same top-model display policy for both charts, conserving every value in other. */
+function limitModelSeries(ms: ModelSeries): ModelSeries {
+  if (!ms.models.length || !ms.points.length) return { ...ms, models: [], points: [] }
+  const totals = new Map(ms.models.map((model) => [model, 0]))
+  for (const point of ms.points)
+    for (const model of ms.models) totals.set(model, (totals.get(model) ?? 0) + ((point as Record<string, number>)[model] ?? 0))
+  const ranked = [...ms.models].sort((a, b) => (totals.get(b) ?? 0) - (totals.get(a) ?? 0))
+  const named = ranked.filter((model) => model !== "other")
   const top = named.slice(0, 6)
   const hasOther = ranked.includes("other") || named.length > top.length
   const topSet = new Set(top)
   const models = hasOther ? [...top, "other"] : top
-  const points = [...byMinute.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([t, slot]) => {
-      const row: { t: number; [m: string]: number } = { t }
-      for (const m of models) row[m] = 0
-      for (const [m, v] of Object.entries(slot)) row[topSet.has(m) ? m : "other"] += v
-      return row
-    })
-  return { models, points }
+  const points = ms.points.map((point) => {
+    const row: { t: number; [model: string]: number } = { t: point.t }
+    for (const model of models) row[model] = 0
+    for (const model of ms.models) {
+      const value = (point as Record<string, number>)[model] ?? 0
+      row[topSet.has(model) ? model : "other"] += value
+    }
+    return row
+  })
+  return { bucketMs: ms.bucketMs, models, points }
 }
 
 /** Cumulate incremental model-series for stacked-area display. */
@@ -196,7 +257,10 @@ function cumulateModelSeries(ms: ModelSeries): { models: string[]; points: Array
 function buildView(g: GlobalSnapshot, selected: string): View {
   if (selected !== "all") {
     const p = g.projects.find((x) => x.projectKey === selected)
-    if (p) return { ...p }
+    if (p) {
+      const displaySeries = limitModelSeries(p.spendByModel)
+      return { ...p, spendByModel: displaySeries, spendByModelRate: normalizeRealtimeModelSeries(displaySeries) }
+    }
   }
   // "All projects" — merge across projects.
   const models = new Map<string, ModelAgg>()
@@ -264,6 +328,8 @@ function buildView(g: GlobalSnapshot, selected: string): View {
   const hitRate = totals.cacheRead + totals.input > 0
     ? totals.cacheRead / (totals.cacheRead + totals.input)
     : 0
+  const mergedSeries = mergeRawModelSeries(g.projects)
+  const displaySeries = limitModelSeries(mergedSeries)
   return {
     totals,
     apiCalls: g.apiCalls,
@@ -283,7 +349,8 @@ function buildView(g: GlobalSnapshot, selected: string): View {
     series: combineSeries(g.projects),
     activityByHour: mergeHourly(g.projects),
     tokensByDay: mergeTokensByDay(g.projects),
-    spendByModel: mergeModelSeries(g.projects),
+    spendByModel: displaySeries,
+    spendByModelRate: normalizeRealtimeModelSeries(displaySeries),
   }
 }
 
@@ -782,6 +849,80 @@ function SpendByModel({ series }: { series: ModelSeries }) {
   )
 }
 
+/** Raw incremental model spend. Keep this separate from SpendByModel: that card is cumulative. */
+function SpendByModelRate({ series }: { series: ModelSeries }) {
+  if (series.bucketMs !== undefined && series.bucketMs !== MODEL_SPEND_BUCKET_MS) {
+    return <div className="py-6 text-center text-sm text-muted-foreground">Minute spend data unavailable for this bucket format</div>
+  }
+  if (!series.points.length || !series.models.length) return <Empty />
+  const points = series.points.slice(-LIVE_CHART_BUCKETS)
+  const firstBucket = points[0].t
+  const lastBucket = points[points.length - 1].t
+  const timeDomain: [number, number] = firstBucket === lastBucket
+    ? [firstBucket - MODEL_SPEND_BUCKET_MS / 2, lastBucket + MODEL_SPEND_BUCKET_MS / 2]
+    : [firstBucket, lastBucket]
+  return (
+    <div>
+      <div className="mb-2 text-[11px] text-muted-foreground">Incremental USD per minute · live buckets</div>
+      <div className="h-[220px] w-full">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={points} margin={{ left: 8, right: 8, top: 6, bottom: 2 }}>
+            <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="3 3" />
+            <XAxis
+              type="number"
+              dataKey="t"
+              domain={timeDomain}
+              tickFormatter={clock}
+              tickLine={false}
+              axisLine={false}
+              tickMargin={8}
+              minTickGap={40}
+              fontSize={10}
+              stroke="var(--muted-foreground)"
+            />
+            <YAxis
+              tickFormatter={(v) => money(v as number, 4)}
+              tickLine={false}
+              axisLine={false}
+              width={58}
+              fontSize={10}
+              stroke="var(--muted-foreground)"
+              label={{ value: "USD / minute", angle: -90, position: "insideLeft", fill: "var(--muted-foreground)", fontSize: 10, offset: 4 }}
+            />
+            <Tooltip
+              contentStyle={TOOLTIP_STYLE}
+              labelFormatter={(t) => `${clock(Number(t))} · minute bucket`}
+              formatter={(v, n) => [money(v as number, 6), shortModel(n as string)]}
+              cursor={{ stroke: "var(--muted-foreground)", strokeDasharray: "3 3" }}
+            />
+            {series.models.map((model, i) => (
+              <Line
+                key={model}
+                dataKey={model}
+                name={model}
+                type="monotone"
+                stroke={SERIES_COLORS[i % SERIES_COLORS.length]}
+                strokeWidth={1.75}
+                dot={false}
+                activeDot={{ r: 3, strokeWidth: 0 }}
+                isAnimationActive={false}
+              />
+            ))}
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
+        {series.models.map((model, i) => (
+          <span key={model} className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <span className="size-2 rounded-[2px]" style={{ background: SERIES_COLORS[i % SERIES_COLORS.length] }} />
+            {shortModel(model)}
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 /* ── project navigation (scales to hundreds of projects) ───── */
 
 type Sort = "spend" | "recent" | "name"
@@ -1019,8 +1160,23 @@ export default function App() {
   const { cards, save } = useCardConfig()
   const [selected, setSelected] = useState<string>("all")
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [minuteTick, setMinuteTick] = useState(0)
 
-  const view = useMemo(() => (data ? buildView(data, selected) : null), [data, selected])
+  // Keep the live chart's rolling minute window moving even when SSE is idle.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>
+    const schedule = () => {
+      const untilNextMinute = MODEL_SPEND_BUCKET_MS - (Date.now() % MODEL_SPEND_BUCKET_MS)
+      timer = setTimeout(() => {
+        setMinuteTick((tick) => tick + 1)
+        schedule()
+      }, untilNextMinute)
+    }
+    schedule()
+    return () => clearTimeout(timer)
+  }, [])
+
+  const view = useMemo(() => (data ? buildView(data, selected) : null), [data, selected, minuteTick])
   const projects = data?.projects ?? []
   const showProjectCol = selected === "all"
   const selectedProject = selected === "all" ? undefined : projects.find((p) => p.projectKey === selected)
@@ -1189,6 +1345,16 @@ export default function App() {
                   </CardContent>
                 </Card>
               )}
+            </div>
+          )}
+          {cards.spendByModelRate && (
+            <div className="mb-4">
+              <Card>
+                <CardContent className="pt-5">
+                  <SectionTitle><Activity size={11} className="mr-1.5 inline" />Spend per time bucket, by model</SectionTitle>
+                  <SpendByModelRate series={view.spendByModelRate} />
+                </CardContent>
+              </Card>
             </div>
           )}
           {(cards.activityByHour || cards.effByModel) && (

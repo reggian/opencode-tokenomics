@@ -55,11 +55,12 @@ describe("Settings", () => {
 
 	test("save then load round-trips the selection", async () => {
 		const s = new Settings()
-		s.apply({ tools: false, spendByModel: false })
+		s.apply({ tools: false, spendByModel: false, spendByModelRate: false })
 		await saveSettings(s)
 		const loaded = await loadSettings()
 		expect(loaded.enabled("tools")).toBe(false)
 		expect(loaded.enabled("spendByModel")).toBe(false)
+		expect(loaded.enabled("spendByModelRate")).toBe(false)
 		expect(loaded.enabled("skills")).toBe(true)
 	})
 })
@@ -87,7 +88,7 @@ describe("aggregator gating", () => {
 
 	test("disabled cards skip their computation (empty in the snapshot)", () => {
 		const off = new Settings()
-		off.apply({ tools: false, skills: false, context: false, agentModel: false, spend: false, activityByHour: false, tokensByDay: false, spendByModel: false })
+		off.apply({ tools: false, skills: false, context: false, agentModel: false, spend: false, activityByHour: false, tokensByDay: false, spendByModel: false, spendByModelRate: false })
 		const agg = new Aggregator(undefined, undefined, off)
 		seed(agg)
 		const snap = agg.computeSnapshot(ROOT)
@@ -97,7 +98,7 @@ describe("aggregator gating", () => {
 		expect(snap.series).toEqual([])
 		expect(snap.activityByHour).toEqual([])
 		expect(snap.tokensByDay).toEqual([])
-		expect(snap.spendByModel.points).toEqual([])
+		expect(snap.spendByModel).toEqual({ bucketMs: 60_000, models: [], points: [] })
 		expect(snap.context.total).toBe(0)
 		// core totals still computed
 		expect(snap.totals.messages).toBe(1)
@@ -112,6 +113,15 @@ describe("aggregator gating", () => {
 		expect(snap.activityByHour.length).toBe(24)
 		expect(snap.tokensByDay.length).toBeGreaterThan(0)
 		expect(snap.spendByModel.points.length).toBeGreaterThan(0)
+	})
+
+	test("computes shared model spend when either model-spend card is enabled", () => {
+		for (const cards of [{ spendByModel: false }, { spendByModelRate: false }]) {
+			const settings = new Settings(cards)
+			const agg = new Aggregator(undefined, undefined, settings)
+			seed(agg)
+			expect(agg.computeSnapshot(ROOT).spendByModel.points.length).toBeGreaterThan(0)
+		}
 	})
 })
 
